@@ -2,7 +2,8 @@
 // 热榜只有列表：Topic.author 借放热度文案，channel 放子榜名，excerpt 放摘要；
 // 有正文的源（InfoQ/IT之家/掘金全文，oschina/Solidot 摘要）正文=原文内容卡。
 export type CommunityId = 'linuxdo' | 'v2ex' | 'toutiao' | 'juejin' | 'ithome' | 'oschina' | 'solidot' | 'infoq'
-  | 'news' | 'tech' | 'fin' | 'ent' | 'community' | 'dev' | 'shopping' | 'weibo' | 'douyin';
+  | 'news' | 'tech' | 'fin' | 'ent' | 'community' | 'dev' | 'shopping' | 'weibo' | 'douyin'
+  | 'chengdu' | 'shuangliu';
 export type Channel = { id: string; name: string };
 export type CommunityInfo = { id: CommunityId; name: string; channels: Channel[] };
 export type Topic = {
@@ -46,4 +47,6 @@ export const COMMUNITIES: CommunityInfo[] = [
   { id: 'shopping', name: '购物', channels: [{ id: 'hot', name: '热榜' }] },
   { id: 'weibo', name: '微博', channels: [{ id: 'hot', name: '热搜' }] },
   { id: 'douyin', name: '抖音', channels: [{ id: 'hot', name: '热点' }] },
+  { id: 'chengdu', name: '成都', channels: [{ id: 'hot', name: '成都' }] },
+  { id: 'shuangliu', name: '双流西航港', channels: [{ id: 'hot', name: '本地' }] },
 ];

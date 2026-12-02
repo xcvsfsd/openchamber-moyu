@@ -53,9 +53,12 @@
 | 购物 | rebang.today `/shopping` | 什么值得买等混排 |
 | 微博 | rebang.today `?tab=weibo` | 热搜词条，✦ 走联网搜索 |
 | 抖音 | rebang.today `?tab=douyin` | 热点，带描述，✦ 走联网搜索 |
+| 成都 | 红星新闻官网首页 | 正文直抽 `cd-article_content`，服务端直出（走 HTTP/1.1） |
+| 双流西航港 | Bing News RSS（`成都双流西航港` + `成都双流` 双 query 合并，标题须含双流/西航港，按时间倒序） | 只有摘要，✦ 直接用摘要总结；Bing 直连 302 被挡，**必须在面板⚙填 HTTP 代理** |
 
 > 知乎、CSDN 已移除：前者要登录、后者全站 JS 安全验证，直连与 tophub 都被挡，留着只会长期报错。
 > 百度热搜在 rebang 上已下线（`?tab=baidu` 会退回全站混排），换成抖音。
+> 双流区 / 成都市政府官网有 JS 验证（412）直连不通，本地新闻改走红星新闻官网 + Bing News RSS 聚合。
 
 ## 缓存
 
@@ -69,6 +72,7 @@
 ## 实现要点
 
 - 宿主 storage 单条 value 上限 64KB，信息流缓存按 48KB 分片。
+- `contributes.origins` 最多 8 个无路径 https 源：超了整份清单判非法（`invalid-manifest`），扩展被标 unloaded，service 不启动、面板一片“服务未就绪”。`bun run build` 会先校验，超限直接报错。
 - 请求排队按 host 串行（linux.do 1.6s、V2EX 1s、其它 250ms）。单纯比较时间戳在并发下会同时穿过去，触发 429。
 - `host.generate` 用小模型（需 `model` 能力），分类解析容忍 `1: X` / `1. X` / `1、X` / `**1.** X` 等格式，漏行整批降级为「其他」而不是错位。
 

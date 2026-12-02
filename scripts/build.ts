@@ -7,6 +7,24 @@ import { fileURLToPath } from 'node:url';
 const root = dirname(fileURLToPath(import.meta.url)) + '/..';
 const R = (p: string): string => resolve(root, p);
 
+// 清单自检：宿主的 inspectGuestPackage 对 origins 有硬限制（1~8 个唯一 https 源、不带路径），
+// 超了整份清单判非法，扩展被标 unloaded，service 根本不会启动（表现为整片“服务未就绪”）。
+const manifest = await Bun.file(R('package.json')).json() as {
+  openchamber?: { contributes?: { origins?: unknown } };
+};
+const origins = manifest.openchamber?.contributes?.origins;
+if (origins !== undefined) {
+  const list = Array.isArray(origins) ? origins : null;
+  if (!list) throw new Error('contributes.origins 必须是数组');
+  if (list.length > 8) throw new Error(`contributes.origins 最多 8 个，当前 ${list.length} 个`);
+  if (new Set(list).size !== list.length) throw new Error('contributes.origins 有重复项');
+  for (const o of list) {
+    if (typeof o !== 'string' || !/^https:\/\/[^/]+$/.test(o)) {
+      throw new Error(`contributes.origins 必须是无路径的 https 源：${String(o)}`);
+    }
+  }
+}
+
 await mkdir(R('panel'), { recursive: true });
 await mkdir(R('service'), { recursive: true });
 

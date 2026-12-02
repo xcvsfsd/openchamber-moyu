@@ -39,7 +39,9 @@ var COMMUNITIES = [
   { id: "dev", name: "开发", channels: [{ id: "hot", name: "热榜" }] },
   { id: "shopping", name: "购物", channels: [{ id: "hot", name: "热榜" }] },
   { id: "weibo", name: "微博", channels: [{ id: "hot", name: "热搜" }] },
-  { id: "douyin", name: "抖音", channels: [{ id: "hot", name: "热点" }] }
+  { id: "douyin", name: "抖音", channels: [{ id: "hot", name: "热点" }] },
+  { id: "chengdu", name: "成都", channels: [{ id: "hot", name: "成都" }] },
+  { id: "shuangliu", name: "双流西航港", channels: [{ id: "hot", name: "本地" }] }
 ];
 
 // src/shared/rss.ts
@@ -67,6 +69,134 @@ var parseRss = (body) => {
     });
   }
   return items;
+};
+
+// src/shared/local.ts
+var stripLocal = (s) => s.replace(/<[^>]+>/g, "").replace(/&nbsp;/g, " ").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&").replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&ldquo;/g, "“").replace(/&rdquo;/g, "”").replace(/&lsquo;/g, "‘").replace(/&rsquo;/g, "’").replace(/&hellip;/g, "…").replace(/&mdash;/g, "—").replace(/&rarr;/g, "→").replace(/&#(\d+);/g, (_, n) => String.fromCharCode(Number(n))).trim();
+var millisLocal = (v) => {
+  const t = v ? Date.parse(v) : NaN;
+  return Number.isNaN(t) ? null : t;
+};
+var hashId = (s) => {
+  let h = 0;
+  for (const c of s)
+    h = h * 31 + c.codePointAt(0) >>> 0;
+  return h.toString(36);
+};
+var cdsbTime = (s, now = Date.now()) => {
+  const t = s.trim();
+  let m = /(\d+)\s*分钟前/.exec(t);
+  if (m)
+    return now - Number(m[1]) * 60000;
+  m = /(\d+)\s*小时前/.exec(t);
+  if (m)
+    return now - Number(m[1]) * 3600000;
+  m = /(\d{1,2})-(\d{1,2})\s+(\d{1,2}):(\d{1,2})/.exec(t);
+  if (m) {
+    const y = new Date(now).getFullYear();
+    const ts = Date.parse(`${y}-${m[1].padStart(2, "0")}-${m[2].padStart(2, "0")}T${m[3].padStart(2, "0")}:${m[4].padStart(2, "0")}:00+08:00`);
+    return Number.isNaN(ts) ? null : ts;
+  }
+  return millisLocal(t);
+};
+var parseCdsbHome = (body, now = Date.now()) => {
+  const out = [];
+  const re = /<li class="news_item">[\s\S]*?<a href="([^"]+)"[\s\S]*?<div class="article_bd">([\s\S]*?)<\/div>[\s\S]*?<span class="soure">([^<]*)<\/span>[\s\S]*?<span class="time">([^<]*)<\/span>/g;
+  let m;
+  while (m = re.exec(body)) {
+    const href = m[1].trim();
+    const title = stripLocal(m[2] ?? "").slice(0, 200);
+    if (!title || !/^https?:\/\//i.test(href))
+      continue;
+    const id = /\/Articles\/\d+\/([0-9a-f]{8,})\.html/i.exec(href)?.[1] ?? hashId(href);
+    out.push({
+      community: "chengdu",
+      id,
+      title,
+      author: (m[3] ?? "").trim().slice(0, 20) || "红星新闻",
+      avatar: null,
+      channel: "成都",
+      replies: null,
+      time: cdsbTime(m[4] ?? "", now),
+      url: href
+    });
+    if (out.length >= 40)
+      break;
+  }
+  return out;
+};
+var extractCdsbArticle = (body) => {
+  const start = body.indexOf('<article class="cd-article_content">');
+  if (start < 0)
+    return null;
+  const end = body.indexOf("</article>", start);
+  if (end < 0)
+    return null;
+  let inner = body.slice(start + '<article class="cd-article_content">'.length, end);
+  inner = inner.replace(/<img\b([^>]*?)>/gi, (tag2) => {
+    const orig = /data-original="([^"]+)"/i.exec(tag2)?.[1];
+    if (!orig)
+      return tag2;
+    return `<img${tag2.slice(4, -1).replace(/\s+src="[^"]*"/i, "").replace(/\s+data-original="[^"]*"/i, "")} src="${orig}">`;
+  });
+  return inner;
+};
+var bingRealUrl = (link) => {
+  const m = /[?&]url=([^&]+)/.exec(link);
+  if (!m)
+    return link;
+  try {
+    return decodeURIComponent(m[1]);
+  } catch {
+    return m[1];
+  }
+};
+var parseBingNewsRss = (xml, area) => {
+  const sources = [];
+  const srcRe = /<News:Source>([^<]*)<\/News:Source>/gi;
+  let sm;
+  while (sm = srcRe.exec(xml))
+    sources.push(sm[1].trim());
+  const out = [];
+  parseRss(xml).forEach((item, i) => {
+    const title = (item.title ?? "").trim();
+    let url = (item.link ?? "").trim().replace(/&amp;/g, "&");
+    if (!title || !url)
+      return;
+    url = bingRealUrl(url);
+    if (!/^https?:\/\//i.test(url) || /bing\.com/i.test(url))
+      return;
+    const desc = item.description ? stripLocal(item.description).slice(0, 300) : "";
+    out.push({
+      community: "shuangliu",
+      id: hashId(url),
+      title: title.slice(0, 200),
+      author: (sources[i] ?? "").slice(0, 20),
+      avatar: null,
+      channel: area,
+      replies: null,
+      time: millisLocal(item.pubDate ?? null),
+      url,
+      excerpt: desc || null
+    });
+  });
+  return out;
+};
+var mergeBingLocal = (lists) => {
+  const seen = new Set;
+  const out = [];
+  for (const items of lists) {
+    for (const t of items) {
+      if (seen.has(t.id))
+        continue;
+      if (!/双流|西航港/.test(t.title))
+        continue;
+      seen.add(t.id);
+      out.push(t);
+    }
+  }
+  out.sort((a, b) => (b.time ?? 0) - (a.time ?? 0));
+  return out.slice(0, 30);
 };
 
 // src/service/net.ts
@@ -1001,6 +1131,52 @@ var solidotList = async (proxy) => {
     };
   }).filter((t) => t.title);
 };
+var chengduList = async (proxy) => {
+  await pace("https://www.cdsb.com/");
+  const ctrl = new AbortController;
+  let raw;
+  try {
+    const h = await h1get("https://www.cdsb.com/", ctrl.signal, { timeoutMs: FETCH_TIMEOUT_MS, proxy });
+    if (h.status !== 200)
+      throw new Error(`成都新闻返回了 ${h.status}`);
+    raw = h.body.toString("utf8");
+  } catch (e) {
+    if (e instanceof Error && /成都新闻返回/.test(e.message))
+      throw e;
+    throw new Error("成都新闻暂时连不上，过一会儿点 ↻ 再试");
+  }
+  const topics = parseCdsbHome(raw);
+  if (topics.length === 0)
+    throw new Error("成都新闻返回的内容读不懂");
+  return topics.slice(0, 30);
+};
+var BING_LOCAL_QUERIES = [
+  { q: "成都双流西航港", area: "西航港" },
+  { q: "成都双流", area: "双流" }
+];
+var shuangliuList = async (proxy) => {
+  const batches = [];
+  for (const { q, area } of BING_LOCAL_QUERIES) {
+    await pace("https://www.bing.com/news/search");
+    const ctrl = new AbortController;
+    try {
+      const h = await h1get(`https://www.bing.com/news/search?q=${encodeURIComponent(q)}&format=rss&setlang=zh-CN`, ctrl.signal, { timeoutMs: FETCH_TIMEOUT_MS, proxy });
+      if (h.status !== 200)
+        continue;
+      const items = parseBingNewsRss(h.body.toString("utf8"), area);
+      if (items.length > 0)
+        batches.push(items);
+    } catch {}
+  }
+  const merged = mergeBingLocal(batches);
+  if (merged.length > 0)
+    return merged;
+  const e = process.env;
+  const direct = !proxy && !e.HTTPS_PROXY && !e.https_proxy && !e.ALL_PROXY && !e.all_proxy && !e.HTTP_PROXY && !e.http_proxy;
+  if (direct)
+    throw new Error("Bing 直连被挡：面板点⚙填 HTTP 代理（和系统代理一致），保存后点 ↻");
+  throw new Error("双流本地新闻暂时连不上，过一会儿点 ↻ 再试");
+};
 var REBANG = {
   news: { url: "https://rebang.today/news", name: "国内新闻" },
   tech: { url: "https://rebang.today/tech", name: "科技" },
@@ -1273,6 +1449,52 @@ var solidotThread = async (id, proxy) => {
   };
   return { topic: t, opening: sopening, posts: [], page: 1, more: false };
 };
+var chengduThread = async (id, proxy) => {
+  const topics = (await cachedList("chengdu", "hot", proxy)).topics;
+  const t = topics.find((x) => x.id === id);
+  if (!t)
+    throw new Error("帖子不存在");
+  const safeUrl = t.url.replace(/&/g, "&amp;");
+  const linkCard = `<p><a href="${safeUrl}">在浏览器中查看原文</a></p>`;
+  await pace(t.url);
+  const ctrl = new AbortController;
+  let raw;
+  try {
+    const h = await h1get(t.url, ctrl.signal, { timeoutMs: FETCH_TIMEOUT_MS, proxy });
+    if (h.status !== 200)
+      throw new Error(`成都新闻返回了 ${h.status}`);
+    raw = h.body.toString("utf8");
+  } catch (e) {
+    if (e instanceof Error && /成都新闻返回/.test(e.message))
+      throw e;
+    throw new Error("成都新闻正文连不上，稍后点↻重试或去浏览器看");
+  }
+  const inner = extractCdsbArticle(raw);
+  if (!inner) {
+    const opening2 = {
+      floor: 0,
+      author: t.author,
+      avatar: null,
+      html: linkCard,
+      time: t.time,
+      replyTo: null,
+      likes: null,
+      byAuthor: true
+    };
+    return { topic: t, opening: opening2, posts: [], page: 1, more: false };
+  }
+  const opening = {
+    floor: 0,
+    author: t.author,
+    avatar: null,
+    html: `${absLinks(inner, "https://static.cdsb.com")}${linkCard}`,
+    time: t.time,
+    replyTo: null,
+    likes: null,
+    byAuthor: true
+  };
+  return { topic: t, opening, posts: [], page: 1, more: false };
+};
 var infoqThread = async (id, proxy) => {
   if (!/^\d{1,12}$/.test(id))
     throw new Error("请求的参数不对（id）");
@@ -1444,6 +1666,10 @@ var fetchList = async (community, channel, proxy) => {
     return solidotList(proxy);
   if (community === "infoq")
     return infoqList(proxy);
+  if (community === "chengdu")
+    return chengduList(proxy);
+  if (community === "shuangliu")
+    return shuangliuList(proxy);
   if (community === "linuxdo")
     return linuxdoList(channel, proxy);
   if (community === "v2ex")
@@ -1506,6 +1732,10 @@ var server = http.createServer((req, res) => {
     cachedThread(`${community}:${id}:${page}`, px, force, async () => {
       if (community === "infoq")
         return infoqThread(id, px);
+      if (community === "chengdu")
+        return chengduThread(id, px);
+      if (community === "shuangliu")
+        return rebangThread(community, id, px);
       if (community === "oschina")
         return oschinaThread(id, px);
       if (community === "solidot")
@@ -1573,7 +1803,7 @@ var server = http.createServer((req, res) => {
     } catch {
       return json(res, 400, { ok: false, error: "bad-url" });
     }
-    const allowed = /^(linux\.do|cdn\.ldstatic\.com|.*\.v2ex\.com|v2ex\.com|.*\.infoq\.cn|static001\.geekbang\.org)$/.test(u.hostname);
+    const allowed = /^(linux\.do|cdn\.ldstatic\.com|.*\.v2ex\.com|v2ex\.com|.*\.infoq\.cn|static001\.geekbang\.org|www\.cdsb\.com|static\.cdsb\.com|images\.cdsb\.com|appstatic\.cdsb\.com)$/.test(u.hostname);
     if (u.protocol !== "https:" || !allowed)
       return json(res, 400, { ok: false, error: "bad-host" });
     (async () => {

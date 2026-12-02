@@ -9,6 +9,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { COMMUNITIES, type CommunityId, type Post, type Thread, type Topic } from '../shared/types.js';
 import { parseRss } from '../shared/rss.js';
+import { parseCdsbHome, extractCdsbArticle, parseBingNewsRss, mergeBingLocal } from '../shared/local.js';
 
 const port = Number(process.env.OPENCHAMBER_SERVICE_PORT);
 const token = process.env.OPENCHAMBER_SERVICE_TOKEN ?? '';
@@ -484,6 +485,51 @@ const solidotList = async (proxy?: string | null): Promise<Topic[]> => {
   }).filter((t) => t.title);
 };
 
+// ---- 本地新闻 ----
+// 成都：红星新闻官网首页（服务端直出，首屏 SSR），对方只支持 HTTP/1.1
+const chengduList = async (proxy?: string | null): Promise<Topic[]> => {
+  await pace('https://www.cdsb.com/');
+  const ctrl = new AbortController();
+  let raw: string;
+  try {
+    const h = await h1get('https://www.cdsb.com/', ctrl.signal, { timeoutMs: FETCH_TIMEOUT_MS, proxy });
+    if (h.status !== 200) throw new Error(`成都新闻返回了 ${h.status}`);
+    raw = h.body.toString('utf8');
+  } catch (e) {
+    if (e instanceof Error && /成都新闻返回/.test(e.message)) throw e;
+    throw new Error('成都新闻暂时连不上，过一会儿点 ↻ 再试');
+  }
+  const topics = parseCdsbHome(raw);
+  if (topics.length === 0) throw new Error('成都新闻返回的内容读不懂');
+  return topics.slice(0, 30);
+};
+
+// 双流西航港：Bing News RSS 双 query 合并（西航港优先），按时间倒序；对方只支持 HTTP/1.1
+const BING_LOCAL_QUERIES = [
+  { q: '成都双流西航港', area: '西航港' },
+  { q: '成都双流', area: '双流' },
+];
+const shuangliuList = async (proxy?: string | null): Promise<Topic[]> => {
+  const batches: Topic[][] = [];
+  for (const { q, area } of BING_LOCAL_QUERIES) {
+    await pace('https://www.bing.com/news/search');
+    const ctrl = new AbortController();
+    try {
+      const h = await h1get(`https://www.bing.com/news/search?q=${encodeURIComponent(q)}&format=rss&setlang=zh-CN`, ctrl.signal, { timeoutMs: FETCH_TIMEOUT_MS, proxy });
+      if (h.status !== 200) continue;
+      const items = parseBingNewsRss(h.body.toString('utf8'), area);
+      if (items.length > 0) batches.push(items);
+    } catch { /* 单个 query 失败不断档 */ }
+  }
+  const merged = mergeBingLocal(batches);
+  if (merged.length > 0) return merged;
+  // 直连时 Bing 按地区 302 挡 RSS（www→cn→/），必须走代理；有代理还失败才是对侧问题
+  const e = process.env;
+  const direct = !proxy && !e.HTTPS_PROXY && !e.https_proxy && !e.ALL_PROXY && !e.all_proxy && !e.HTTP_PROXY && !e.http_proxy;
+  if (direct) throw new Error('Bing 直连被挡：面板点⚙填 HTTP 代理（和系统代理一致），保存后点 ↻');
+  throw new Error('双流本地新闻暂时连不上，过一会儿点 ↻ 再试');
+};
+
 // ---- 热榜聚合站 rebang.today（Next.js RSC 直出，一块数据带多个平台） ----
 // 首页/分类页/`?tab=` 都能取到 items[]：标题、直链、摘要、热度、平台名。
 const REBANG: Record<string, { url: string; name: string }> = {
@@ -697,6 +743,39 @@ const solidotThread = async (id: string, proxy?: string | null): Promise<Thread>
   };
   return { topic: t, opening: sopening, posts: [], page: 1, more: false };
 };
+// 成都正文直抽：static.cdsb.com 文章页 SSR，<article class="cd-article_content"> 即正文体
+const chengduThread = async (id: string, proxy?: string | null): Promise<Thread> => {
+  const topics = (await cachedList('chengdu', 'hot', proxy)).topics;
+  const t = topics.find((x) => x.id === id);
+  if (!t) throw new Error('帖子不存在');
+  const safeUrl = t.url.replace(/&/g, '&amp;');
+  const linkCard = `<p><a href="${safeUrl}">在浏览器中查看原文</a></p>`;
+  await pace(t.url);
+  const ctrl = new AbortController();
+  let raw: string;
+  try {
+    const h = await h1get(t.url, ctrl.signal, { timeoutMs: FETCH_TIMEOUT_MS, proxy });
+    if (h.status !== 200) throw new Error(`成都新闻返回了 ${h.status}`);
+    raw = h.body.toString('utf8');
+  } catch (e) {
+    if (e instanceof Error && /成都新闻返回/.test(e.message)) throw e;
+    throw new Error('成都新闻正文连不上，稍后点↻重试或去浏览器看');
+  }
+  const inner = extractCdsbArticle(raw);
+  if (!inner) {
+    const opening: Post = {
+      floor: 0, author: t.author, avatar: null, html: linkCard,
+      time: t.time, replyTo: null, likes: null, byAuthor: true,
+    };
+    return { topic: t, opening, posts: [], page: 1, more: false };
+  }
+  const opening: Post = {
+    floor: 0, author: t.author, avatar: null,
+    html: `${absLinks(inner, 'https://static.cdsb.com')}${linkCard}`,
+    time: t.time, replyTo: null, likes: null, byAuthor: true,
+  };
+  return { topic: t, opening, posts: [], page: 1, more: false };
+};
 // InfoQ 正文直抽：文章页 Nuxt SSR，<div class="ProseMirror"> 即正文体
 const infoqThread = async (id: string, proxy?: string | null): Promise<Thread> => {
   if (!/^\d{1,12}$/.test(id)) throw new Error('请求的参数不对（id）');
@@ -837,6 +916,8 @@ const fetchList = async (community: CommunityId, channel: string, proxy?: string
   if (community === 'oschina') return oschinaList(proxy);
   if (community === 'solidot') return solidotList(proxy);
   if (community === 'infoq') return infoqList(proxy);
+  if (community === 'chengdu') return chengduList(proxy);
+  if (community === 'shuangliu') return shuangliuList(proxy);
   if (community === 'linuxdo') return linuxdoList(channel, proxy);
   if (community === 'v2ex') return v2exList(channel, proxy);
   throw new Error('bad-community');
@@ -891,6 +972,9 @@ const server = http.createServer((req, res) => {
     const force = url.searchParams.get('force') === '1';
     cachedThread(`${community}:${id}:${page}`, px, force, async () => {
       if (community === 'infoq') return infoqThread(id, px);
+      if (community === 'chengdu') return chengduThread(id, px);
+      // 双流西航港只有摘要 + 原文链接（各 outlets 反爬不一，不抓正文），复用摘要卡逻辑
+      if (community === 'shuangliu') return rebangThread(community, id, px);
       if (community === 'oschina') return oschinaThread(id, px);
       if (community === 'solidot') return solidotThread(id, px);
       if (community === 'juejin') return juejinThread(id, px);
@@ -958,7 +1042,7 @@ const server = http.createServer((req, res) => {
     const src = url.searchParams.get('url') ?? '';
     let u: URL;
     try { u = new URL(src); } catch { return json(res, 400, { ok: false, error: 'bad-url' }); }
-    const allowed = /^(linux\.do|cdn\.ldstatic\.com|.*\.v2ex\.com|v2ex\.com|.*\.infoq\.cn|static001\.geekbang\.org)$/.test(u.hostname);
+    const allowed = /^(linux\.do|cdn\.ldstatic\.com|.*\.v2ex\.com|v2ex\.com|.*\.infoq\.cn|static001\.geekbang\.org|www\.cdsb\.com|static\.cdsb\.com|images\.cdsb\.com|appstatic\.cdsb\.com)$/.test(u.hostname);
     if (u.protocol !== 'https:' || !allowed) return json(res, 400, { ok: false, error: 'bad-host' });
     (async () => {
       await pace(u.toString());

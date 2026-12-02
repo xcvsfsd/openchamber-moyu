@@ -21,14 +21,17 @@ window.addEventListener('unhandledrejection', (e) => {
 
 // rebang 聚合源：详情页拿不到正文，只有列表里那份摘要（可能为空）
 const PLATFORM_SRC: readonly string[] = ['news', 'tech', 'fin', 'ent', 'community', 'dev', 'shopping', 'weibo', 'douyin'];
+// 有摘要无正文的源：总结直接用摘要（没摘要才联网搜）；双流西航港（Bing RSS 聚合）同理
+const EXCERPT_SRC: readonly string[] = [...PLATFORM_SRC, 'shuangliu'];
 // 无可抓正文的源：有摘要用摘要，没摘要联网搜索；头条同样走联网
-const TITLE_ONLY: readonly string[] = ['toutiao', ...PLATFORM_SRC];
+const TITLE_ONLY: readonly string[] = ['toutiao', ...PLATFORM_SRC, 'shuangliu'];
 // AI 分类候选（固定集合，避免碎片化）
 const CATS = ['AI科技', '数码', '互联网', '财经', '时政', '社会', '娱乐', '体育', '汽车', '房产', '教育', '健康', '科学', '游戏', '其他'];
 const LIST_TTL = 3 * 60 * 1000;
-const PER_PAIR = 12; // 每个社区频道最多取几条（20 个榜单，控制总量）
-const CAT_BATCH = 30; // 一次分类几条标题
-const CAT_WORKERS = 3; // 分类并发路数（串行太慢，并发跑小模型）
+const PER_PAIR = 12; // 每个社区频道最多取几条（榜单多，控制总量）
+const CAT_BATCH = 20; // 一次分类几条标题（批小一点，单次生成更快，不容易撞宿主的预算超时）
+const CAT_WORKERS = 2; // 分类并发路数（beam 这类小模型并发一高就排队超时）
+const CAT_MAX_FAILS = 3; // 连续失败几批才暂停分类；偶发一批超时只丢这一批
 
 const host = connectHost();
 const root = document.querySelector<HTMLElement>('#app');
@@ -116,7 +119,7 @@ const cname = $('cname');
 const topicsEl = $('topics');
 const chipsEl = $('catchips');
 
-const BUILD = 'v0.17.1-clean';
+const BUILD = 'v0.18.0-local';
 cname.textContent = '阅读';
 (document.querySelector('#build') as HTMLElement).textContent = BUILD;
 
@@ -126,12 +129,11 @@ let failed: string[] = [];
 let listAt = 0;
 let busy = false;
 let feedRun = 0;
+let feedErr = '';
 // 分类：内存 + storage 双缓存（标题键），失败的源不阻塞
 const catMem = new Map<string, string>();
 let catsOff = false;
 let selCat = '';
-let catDone = 0;
-let catTotal = 0;
 let catRunning = false;
 
 const say = (html: string): void => {
@@ -206,8 +208,8 @@ function updateChipCounts(): void {
   for (const t of topics) {
     if (readSet.has(rkey(t))) continue;
     all++;
-    const c = catMem.get(ckey(t));
-    if (c) counts.set(c, (counts.get(c) ?? 0) + 1);
+    const c = catOf(t);
+    counts.set(c, (counts.get(c) ?? 0) + 1);
   }
   for (const b of chipsEl.querySelectorAll<HTMLButtonElement>('[data-cat]')) {
     const cat = b.dataset.cat ?? '';
@@ -248,6 +250,8 @@ const tid = (s: string): string => {
 const tkey = (t: Topic): string => tid(t.title.slice(0, 30));
 
 const ckey = (t: Topic): string => `moyu:cat:${tkey(t)}`;
+// 没有分类结果的条目也归到“其他”，不出现无类目的散落条目
+const catOf = (t: Topic): string => catMem.get(ckey(t)) ?? '其他';
 
 // 总结缓存：整表存（上限 120 条），启动预载，列表直接铺出来，不用再点 ✦
 const sumKey = (t: Topic): string => `moyu:csum:${tkey(t)}`;
@@ -360,8 +364,11 @@ const takeReadSnap = (): void => { readSnap = new Set(readSet); };
 
 // 消息标签：日期 + 来源（无则不显示）
 const COMM_NAME = new Map(COMMUNITIES.map((c) => [c.id as string, c.name]));
-const srcLabel = (t: Topic): string =>
-  (PLATFORM_SRC as readonly string[]).includes(t.community) && t.author ? t.author : (COMM_NAME.get(t.community) ?? '');
+const srcLabel = (t: Topic): string => {
+  // 双流西航港：标签同时带片区和出处，如【西航港·搜狐】
+  if (t.community === 'shuangliu') return [t.channel, t.author].filter(Boolean).join('·');
+  return (PLATFORM_SRC as readonly string[]).includes(t.community) && t.author ? t.author : (COMM_NAME.get(t.community) ?? '');
+};
 const fmtDay = (ts: number | null): string => {
   if (!ts) return '';
   const d = new Date(ts);
@@ -444,14 +451,20 @@ const paintSources = (): void => {
 
 const paintList = (): void => {
   paintSources();
-  const present = [...new Set(topics.map((t) => catMem.get(ckey(t))).filter((c): c is string => !!c))];
+  const present = [...new Set(topics.map(catOf))];
   const ordered = CATS.filter((c) => present.includes(c));
   paintChips();
   const tstr = listAt > 0 ? (() => { const d = new Date(listAt); return `${d.getHours()}:${String(d.getMinutes()).padStart(2, '0')}`; })() : '';
-  const cprog = catRunning ? ` · 分类 ${catDone}/${catTotal}` : '';
+  // 分类进度常驻：按已归类的实际条数算，跑完也保留最终值，不再随 catRunning 消失
+  const cDone = topics.reduce((n, t) => n + (catMem.has(ckey(t)) ? 1 : 0), 0);
+  const cprog = topics.length > 0 ? ` · 分类 ${cDone}/${topics.length}${catRunning ? '中' : ''}` : '';
   ($('tcount') as HTMLElement).textContent = topics.length > 0 ? `${topics.length}${tstr ? ` · 更新 ${tstr}` : ''}${cprog}` : (tstr ? `更新 ${tstr}` : '');
   const se = document.querySelector('#srcerr');
-  if (se) se.textContent = failed.length > 0 ? `暂不可用：${failed.join('、')}（多为对侧限流，过一会儿点↻再试）` : '';
+  if (se) {
+    se.textContent = topics.length === 0 && failed.length > 0 && feedErr
+      ? `全部失败，service 报错：${feedErr}`
+      : failed.length > 0 ? `暂不可用：${failed.join('、')}（多为对侧限流，过一会儿点↻再试）` : '';
+  }
   topicsEl.innerHTML = '';
   // 未读在前、已读在后（按进入时的快照，hover 不重排）
   const sorted = readSnap
@@ -459,7 +472,7 @@ const paintList = (): void => {
     : topics;
   const groups = selCat ? [selCat] : ordered.length > 0 ? ordered : [''];
   for (const g of groups) {
-    const rows = sorted.filter((t) => !g || catMem.get(ckey(t)) === g);
+    const rows = sorted.filter((t) => !g || catOf(t) === g);
     if (!selCat && g) {
       const unread = rows.filter((t) => !readSet.has(rkey(t))).length;
       const h = document.createElement('div');
@@ -528,14 +541,26 @@ const pruneAiCache = (): void => {
 };
 
 const classifyAll = async (run: number): Promise<void> => {
-  if (catsOff) return;
+  if (catsOff) {
+    // 分类已关闭：新拉到的条目也直接归“其他”，不留无类目项
+    let dirty = false;
+    for (const t of topics) if (!catMem.has(ckey(t))) { setCat(ckey(t), '其他'); dirty = true; }
+    if (dirty) saveCats();
+    paintList();
+    return;
+  }
   const pending = topics.filter((t) => !catMem.has(ckey(t)));
-  catTotal = pending.length;
-  catDone = 0;
   catRunning = pending.length > 0;
   paintList();
   if (pending.length === 0) return;
   let bi = 0;
+  let fails = 0; // 连续失败的批次数
+  // 分类停掉时，把还没归类的条目统一塞进“其他”，不留无类目项
+  const markRestOther = (): void => {
+    let dirty = false;
+    for (const t of topics) if (!catMem.has(ckey(t))) { setCat(ckey(t), '其他'); dirty = true; }
+    if (dirty) saveCats();
+  };
   const worker = async (): Promise<void> => {
     while (true) {
       if (run !== feedRun || catsOff) return;
@@ -548,7 +573,7 @@ const classifyAll = async (run: number): Promise<void> => {
         const g = await host.generate({
           system: `你是中文新闻分类器。把每条标题归入以下恰好一个分类：${CATS.join('、')}。只输出每行“序号:分类”，无多余文字。`,
           prompt: lines,
-          maxOutputTokens: 320,
+          maxOutputTokens: 240,
         });
         if (run !== feedRun || catsOff) return;
         // 宽容解析：模型可能输出 "1: AI科技" / "1. AI科技" / "1、AI科技" / "**1.** AI科技"
@@ -568,19 +593,31 @@ const classifyAll = async (run: number): Promise<void> => {
           batch.forEach((t, j) => setCat(ckey(t), got[j] ?? '其他'));
         }
         saveCats();
+        fails = 0;
       } catch (e) {
         const code = (e as { code?: string })?.code;
-        if (code === 'NO_MODEL' || code === 'MODEL_FAILED') {
+        if (code === 'NO_MODEL') {
           catsOff = true;
           catRunning = false;
-          say(esc(code === 'NO_MODEL' ? '无可用小模型，AI 分类关闭（列表照常）' : '小模型出错，AI 分类暂停（列表照常）'));
+          markRestOther();
+          say(esc('无可用小模型，AI 分类关闭（列表照常）'));
           paintList();
           return;
         }
-        // 单批失败：全标其他，不重试
+        // MODEL_FAILED 多半是小模型超时：这一批先归“其他”，后面的批次继续跑。
+        // 只有连续多批都失败才暂停分类——之前一批超时就永久关闭，太脆。
         for (const t of batch) setCat(ckey(t), '其他');
+        saveCats();
+        fails += 1;
+        if (fails >= CAT_MAX_FAILS) {
+          catsOff = true;
+          catRunning = false;
+          markRestOther();
+          say(esc('小模型连续超时/失败，AI 分类已暂停（剩余条目归入「其他」）'));
+          paintList();
+          return;
+        }
       }
-      catDone = Math.min(pending.length, catDone + batch.length);
       if (run !== feedRun) return;
       paintList();
     }
@@ -606,21 +643,33 @@ const summarize = async (t: Topic, row: HTMLElement, btn: HTMLButtonElement): Pr
   try {
     let s = sumOf(t);
     if (!s) {
-      // rebang 源只有摘要：直接用，不请求 /thread；没摘要就交给下面的联网兜底
+      // 先尝试原文：有摘要的源直接用摘要；榜单类标题源没有正文，跳过 /thread。
+      // 其余源请求正文，失败也不报错——统一交给下面的联网搜索兜底。
       let text = '';
-      if ((PLATFORM_SRC as readonly string[]).includes(t.community)) {
+      if ((EXCERPT_SRC as readonly string[]).includes(t.community)) {
         text = t.excerpt && t.excerpt.length >= 30 ? t.excerpt.slice(0, 2500) : '';
-      } else {
-        const r = await svc('GET', `/thread?community=${t.community}&id=${encodeURIComponent(t.id)}&page=1`);
-        const j = JSON.parse(r.body) as { ok: boolean; thread?: Thread; error?: string };
-        if (!j.ok || !j.thread) throw new Error(j.error ?? '正文失败');
-        const th = j.thread;
-        text = [th.opening ? htmlText(th.opening.html) : '', ...th.posts.map((p) => htmlText(p.html))]
-          .filter(Boolean).join('\n').slice(0, 3500);
+      } else if (!(TITLE_ONLY as readonly string[]).includes(t.community)) {
+        try {
+          const r = await svc('GET', `/thread?community=${t.community}&id=${encodeURIComponent(t.id)}&page=1`);
+          const j = JSON.parse(r.body) as { ok: boolean; thread?: Thread; error?: string };
+          if (j.ok && j.thread) {
+            const th = j.thread;
+            text = [th.opening ? htmlText(th.opening.html) : '', ...th.posts.map((p) => htmlText(p.html))]
+              .filter(Boolean).join('\n').slice(0, 3500);
+          }
+        } catch { /* 正文拿不到就走联网搜索 */ }
       }
-      if (!text) {
-        // 无可抓正文：先联网搜这条标题，用搜索摘要总结；搜不到才退化为标题版
-        if (!(TITLE_ONLY as readonly string[]).includes(t.community)) throw new Error('这篇没有可总结的正文');
+      if (text) {
+        const g = await host.generate({
+          system: '你是中文内容总结助手。根据给定的帖子内容，用2-4句话概括核心观点或结论；严禁编造原文没有的信息；只输出总结。',
+          prompt: `【${t.title}】\n${text}`,
+          maxOutputTokens: 256,
+        });
+        s = g.text.trim().slice(0, 500);
+        if (!s) throw new Error('小模型没有返回总结');
+      } else {
+        // 榜单只收录标题 / 正文不可用：直接联网搜这条标题，用搜索结果总结；
+        // 搜不到就显示“无更多消息”，不再拿标题硬凑，也不显示“正文失败”。
         let web = '';
         try {
           const sr = await svc('GET', `/search?q=${encodeURIComponent(t.title)}`);
@@ -636,31 +685,16 @@ const summarize = async (t: Topic, row: HTMLElement, btn: HTMLButtonElement): Pr
             });
             web = g.text.trim().slice(0, 500);
           }
-        } catch { /* 搜索失败就退回标题版 */ }
-        if (web) {
-          s = web + '（联网版）';
-        } else {
-          const g = await host.generate({
-            system: '你是中文标题提炼助手。只根据帖子标题和版块信息，用一句话（不超过40字）概括它在讨论什么；严禁编造标题里没有的具体事实；只输出这一句话。',
-            prompt: `【${t.title}】`,
-            maxOutputTokens: 64,
-          });
-          s = g.text.trim().slice(0, 80);
-          if (!s) throw new Error('小模型没有返回总结');
-          s += '（标题版）';
-        }
-      } else {
-        const g = await host.generate({
-          system: '你是中文内容总结助手。根据给定的帖子内容，用2-4句话概括核心观点或结论；严禁编造原文没有的信息；只输出总结。',
-          prompt: `【${t.title}】\n${text}`,
-          maxOutputTokens: 256,
-        });
-        s = g.text.trim().slice(0, 500);
-        if (!s) throw new Error('小模型没有返回总结');
+        } catch { /* 搜索失败就显示无更多消息 */ }
+        // 搜不到就直接说明，不再拿标题硬凑一句总结
+        s = web ? web + '（联网版）' : '无更多消息';
       }
-      sumMem.set(key, s);
-      sumTime.set(key, Date.now());
-      saveSums();
+      // “无更多消息”不缓存：可能是临时搜不到，下次还能重试
+      if (s !== '无更多消息') {
+        sumMem.set(key, s);
+        sumTime.set(key, Date.now());
+        saveSums();
+      }
     }
     row.appendChild(sumCard(t, s));
   } catch (e) {
@@ -688,7 +722,7 @@ const pollAll = async (force = false): Promise<void> => {
   const run = ++feedRun;
   try {
     const pairs = COMMUNITIES.flatMap((c) => c.channels.map((ch) => ({ c, ch })));
-    topics = []; failed = [];
+    topics = []; failed = []; feedErr = '';
     ($('tcount') as HTMLElement).textContent = `加载中 0/${pairs.length}`;
     topicsEl.innerHTML = '';
     chipsEl.innerHTML = '';
@@ -704,15 +738,23 @@ const pollAll = async (force = false): Promise<void> => {
         if (run !== feedRun) return;
         ($('tcount') as HTMLElement).textContent = `加载中 ${topics.length} · 已回 ${pairs.length - failed.length}/${pairs.length}`;
         paintList();
-      } catch {
+      } catch (e) {
         if (run !== feedRun) return;
         if (!failed.includes(c.name)) failed.push(c.name);
+        // 记住第一条真实错误：全灭时基本是 service 本身没起来，别只显示“暂不可用”
+        if (!feedErr) feedErr = e instanceof Error ? e.message : String(e);
       }
     }));
     if (run !== feedRun) return;
     listAt = Date.now();
     // 跨源去重（完全同题 / 包含关系 / 高重叠都算同一事件）
     topics = dedupeTopics(topics);
+    // 手动刷新：已读历史消息直接过滤掉，不再以灰色旧条目留在列表里；
+    // 同时给分类一次重试机会（比如刚换了更快的小模型）
+    if (force) {
+      topics = topics.filter((t) => !readSet.has(rkey(t)));
+      catsOff = false;
+    }
     takeReadSnap();
     void saveFeed();
     say('');
@@ -735,7 +777,7 @@ $('b-clearcache').onclick = async (): Promise<void> => {
     sumMem.clear();
     sumTime.clear();
     catsOff = false;
-    catDone = 0; catTotal = 0; catRunning = false;
+    catRunning = false;
     out.textContent = `已清 ${drop.length} 条，正在用当前模型重算分类…`;
     void classifyAll(++feedRun);
     paintList();
@@ -792,8 +834,10 @@ const loadModelSel = async (): Promise<void> => {
     } else if (out && out.textContent.startsWith('注意：')) {
       out.textContent = '';
     }
-  } catch {
-    sel.innerHTML = '<option value="__default">service 未就绪</option>';
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : String(e);
+    // 别把真实原因吞掉：service 没起来 / 被禁用时，这里就是唯一线索
+    sel.innerHTML = `<option value="__default">service 未就绪：${msg}</option>`;
   }
 };
 

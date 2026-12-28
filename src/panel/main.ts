@@ -19,7 +19,7 @@ window.addEventListener('unhandledrejection', (e) => {
   showBootErrors();
 });
 
-// rebang 聚合源：详情页拿不到正文，只有列表里那份摘要（可能为空）
+// 资讯/热榜直连源：详情页拿不到正文，只有列表里那份摘要（可能为空）
 const PLATFORM_SRC: readonly string[] = ['news', 'tech', 'fin', 'ent', 'community', 'dev', 'shopping', 'weibo', 'douyin'];
 // 有摘要无正文的源：总结直接用摘要（没摘要才联网搜）；双流西航港（Bing RSS 聚合）同理
 const EXCERPT_SRC: readonly string[] = [...PLATFORM_SRC, 'shuangliu'];
@@ -668,33 +668,35 @@ const summarize = async (t: Topic, row: HTMLElement, btn: HTMLButtonElement): Pr
         s = g.text.trim().slice(0, 500);
         if (!s) throw new Error('小模型没有返回总结');
       } else {
-        // 榜单只收录标题 / 正文不可用：直接联网搜这条标题，用搜索结果总结；
-        // 搜不到就显示“无更多消息”，不再拿标题硬凑，也不显示“正文失败”。
-        let web = '';
+        // 榜单只收录标题 / 正文不可用：先联网搜这条标题，用搜索结果总结；
+        // 关键：搜不到也必须交给小模型（据标题概括），绝不跳过模型直接显示“无消息”。
+        let ctx = '';
         try {
           const sr = await svc('GET', `/search?q=${encodeURIComponent(t.title)}`);
           const sj = JSON.parse(sr.body) as { ok: boolean; results?: Array<{ title: string; snippet: string; site: string }>; error?: string };
           if (sj.ok && sj.results && sj.results.length > 0) {
-            const ctx = sj.results.slice(0, 5)
+            ctx = sj.results.slice(0, 5)
               .map((x, i) => `${i + 1}. 「${x.title}」${x.snippet}${x.site ? `（${x.site}）` : ''}`)
               .join('\n').slice(0, 2500);
-            const g = await host.generate({
-              system: '你是中文热点总结助手。根据多条搜索结果（标题+摘要），用2-4句话概括这件事的核心信息；只写多数来源一致的内容，不确定的加“据报道”；严禁编造；只输出总结。',
-              prompt: `【${t.title}】\n${ctx}`,
-              maxOutputTokens: 256,
-            });
-            web = g.text.trim().slice(0, 500);
           }
-        } catch { /* 搜索失败就显示无更多消息 */ }
-        // 搜不到就直接说明，不再拿标题硬凑一句总结
-        s = web ? web + '（联网版）' : '无更多消息';
+        } catch { /* 搜索失败也继续，用标题直接让模型概括 */ }
+        const g = await host.generate(ctx ? {
+          system: '你是中文热点总结助手。根据多条搜索结果（标题+摘要），用2-4句话概括这件事的核心信息；只写多数来源一致的内容，不确定的加“据报道”；严禁编造；只输出总结。',
+          prompt: `【${t.title}】\n${ctx}`,
+          maxOutputTokens: 256,
+        } : {
+          system: '你是中文内容总结助手。仅根据给出的标题，用2-3句话说明这条消息讲了什么、可能涉及的背景；信息不足时如实说明，严禁编造具体细节；只输出总结。',
+          prompt: `【${t.title}】`,
+          maxOutputTokens: 200,
+        });
+        const web = g.text.trim().slice(0, 500);
+        if (!web) throw new Error('小模型没有返回总结');
+        s = web + (ctx ? '（联网版）' : '（标题版）');
       }
-      // “无更多消息”不缓存：可能是临时搜不到，下次还能重试
-      if (s !== '无更多消息') {
-        sumMem.set(key, s);
-        sumTime.set(key, Date.now());
-        saveSums();
-      }
+      // 总结一律来自模型：缓存，避免重复调用
+      sumMem.set(key, s);
+      sumTime.set(key, Date.now());
+      saveSums();
     }
     row.appendChild(sumCard(t, s));
   } catch (e) {

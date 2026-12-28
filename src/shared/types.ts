@@ -45,7 +45,7 @@ export const COMMUNITIES: CommunityInfo[] = [
   { id: 'community', name: '社区', channels: [{ id: 'hot', name: '热帖' }] },
   { id: 'dev', name: '开发', channels: [{ id: 'hot', name: '热榜' }] },
   { id: 'shopping', name: '购物', channels: [{ id: 'hot', name: '热榜' }] },
-  { id: 'weibo', name: '微博', channels: [{ id: 'hot', name: '热搜' }] },
+  { id: 'weibo', name: '百度热搜', channels: [{ id: 'hot', name: '热搜' }] },
   { id: 'douyin', name: '抖音', channels: [{ id: 'hot', name: '热点' }] },
   { id: 'chengdu', name: '成都', channels: [{ id: 'hot', name: '成都' }] },
   { id: 'shuangliu', name: '双流西航港', channels: [{ id: 'hot', name: '本地' }] },

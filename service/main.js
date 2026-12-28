@@ -38,7 +38,7 @@ var COMMUNITIES = [
   { id: "community", name: "社区", channels: [{ id: "hot", name: "热帖" }] },
   { id: "dev", name: "开发", channels: [{ id: "hot", name: "热榜" }] },
   { id: "shopping", name: "购物", channels: [{ id: "hot", name: "热榜" }] },
-  { id: "weibo", name: "微博", channels: [{ id: "hot", name: "热搜" }] },
+  { id: "weibo", name: "百度热搜", channels: [{ id: "hot", name: "热搜" }] },
   { id: "douyin", name: "抖音", channels: [{ id: "hot", name: "热点" }] },
   { id: "chengdu", name: "成都", channels: [{ id: "hot", name: "成都" }] },
   { id: "shuangliu", name: "双流西航港", channels: [{ id: "hot", name: "本地" }] }
@@ -1177,108 +1177,292 @@ var shuangliuList = async (proxy) => {
     throw new Error("Bing 直连被挡：面板点⚙填 HTTP 代理（和系统代理一致），保存后点 ↻");
   throw new Error("双流本地新闻暂时连不上，过一会儿点 ↻ 再试");
 };
-var REBANG = {
-  news: { url: "https://rebang.today/news", name: "国内新闻" },
-  tech: { url: "https://rebang.today/tech", name: "科技" },
-  fin: { url: "https://rebang.today/fin", name: "财经" },
-  ent: { url: "https://rebang.today/ent", name: "娱乐" },
-  community: { url: "https://rebang.today/community", name: "社区" },
-  dev: { url: "https://rebang.today/dev", name: "开发" },
-  shopping: { url: "https://rebang.today/shopping", name: "购物" },
-  weibo: { url: "https://rebang.today/?tab=weibo", name: "微博" },
-  douyin: { url: "https://rebang.today/?tab=douyin", name: "抖音" }
+var fetchH1Text = async (url, proxy, timeoutMs = FETCH_TIMEOUT_MS) => {
+  await pace(url);
+  const ctrl = new AbortController;
+  const h = await h1get(url, ctrl.signal, { timeoutMs, proxy });
+  if (h.status !== 200)
+    throw new Error(`返回了 ${h.status}`);
+  return h.body.toString("utf8");
 };
-var decodeFlight = (body) => {
-  const re = /self\.__next_f\.push\(\[1,"((?:[^"\\]|\\.)*)"\]\)/g;
-  let out = "";
-  let m;
-  while (m = re.exec(body)) {
-    try {
-      out += JSON.parse(`"${m[1]}"`);
-    } catch {}
+var rssTopics = (items, community, channel, sourceName) => {
+  const out = [];
+  for (const item of items) {
+    const link = (item.link ?? "").replace(/<!\[CDATA\[|\]\]>/g, "").trim();
+    const title = stripTags(item.title ?? "").slice(0, 200);
+    if (!title || !/^https?:\/\//i.test(link))
+      continue;
+    out.push({
+      community,
+      id: hashId(link),
+      title,
+      author: sourceName,
+      avatar: null,
+      channel,
+      replies: null,
+      time: millis(typeof item.pubDate === "string" ? item.pubDate : null),
+      url: link,
+      excerpt: item.description ? stripTags(item.description).slice(0, 300) : null
+    });
+    if (out.length >= 40)
+      break;
   }
   return out;
 };
-var grabArray = (s, needle) => {
-  const at = s.indexOf(needle);
-  if (at < 0)
-    return null;
-  const start = s.indexOf("[", at);
-  if (start < 0)
-    return null;
-  let depth = 0, inStr = false, esc = false;
-  for (let k = start;k < s.length; k++) {
-    const c = s[k];
-    if (inStr) {
-      if (esc)
-        esc = false;
-      else if (c === "\\")
-        esc = true;
-      else if (c === '"')
-        inStr = false;
-      continue;
-    }
-    if (c === '"')
-      inStr = true;
-    else if (c === "[")
-      depth++;
-    else if (c === "]") {
-      depth--;
-      if (depth === 0)
-        return s.slice(start, k + 1);
+var mergeTopics = (batches, limit = 40) => {
+  const seen = new Set;
+  const out = [];
+  const maxLen = Math.max(0, ...batches.map((b) => b.length));
+  for (let i = 0;i < maxLen && out.length < limit; i++) {
+    for (const b of batches) {
+      const t = b[i];
+      if (!t || seen.has(t.id))
+        continue;
+      seen.add(t.id);
+      out.push(t);
+      if (out.length >= limit)
+        break;
     }
   }
-  return null;
+  return out;
 };
-var rebangList = async (community, proxy) => {
-  const cfg = REBANG[community];
-  if (!cfg)
-    throw new Error("没有这个信息源");
-  let r;
-  try {
-    r = await timedFetch(cfg.url, proxy);
-  } catch {
-    throw new Error("热榜聚合站暂时连不上，过一会儿点 ↻ 再试");
+var combineFeeds = async (feeds, community, channel, proxy) => {
+  const batches = [];
+  for (const f of feeds) {
+    try {
+      batches.push(rssTopics(parseRss(await fetchH1Text(f.url, proxy)), community, channel, f.name));
+    } catch {}
   }
-  if (r.status !== 200)
-    throw new Error(`热榜聚合站返回了 ${r.status}`);
-  const raw = decodeFlight(await r.text());
-  const seg = grabArray(raw, '"items"');
-  if (!seg)
-    throw new Error("热榜聚合站返回的内容读不懂");
-  let items;
+  const merged = mergeTopics(batches, 40);
+  if (merged.length === 0)
+    throw new Error("暂时连不上，过一会儿点 ↻ 再试");
+  return merged;
+};
+var newsList = (proxy) => combineFeeds([
+  { url: "https://plink.anyfeeder.com/thepaper", name: "澎湃新闻" },
+  { url: "https://plink.anyfeeder.com/zaobao/realtime/china", name: "联合早报" }
+], "news", "要闻", proxy);
+var techList = (proxy) => combineFeeds([
+  { url: "https://www.ifanr.com/feed", name: "爱范儿" },
+  { url: "https://sspai.com/feed", name: "少数派" }
+], "tech", "科技", proxy);
+var shoppingList = (proxy) => combineFeeds([
+  { url: "https://post.smzdm.com/feed/", name: "什么值得买" }
+], "shopping", "购物", proxy);
+var finList = async (proxy) => {
+  let data;
   try {
-    items = JSON.parse(seg);
-  } catch {
-    throw new Error("热榜聚合站返回的内容读不懂");
+    const r = await timedFetch("https://feed.mix.sina.com.cn/api/roll/get?pageid=153&lid=2516&num=20&page=1", proxy);
+    if (r.status !== 200)
+      throw new Error(`新浪财经返回了 ${r.status}`);
+    data = await r.json();
+  } catch (e) {
+    if (e instanceof Error && /新浪财经返回/.test(e.message))
+      throw e;
+    throw new Error("新浪财经暂时连不上，过一会儿点 ↻ 再试");
   }
-  if (!Array.isArray(items) || items.length === 0)
-    throw new Error("热榜聚合站返回的内容读不懂");
-  const tabs = new Map;
-  for (const m of raw.matchAll(/"tabKey":"([^"]+)","name":"([^"]+)"/g))
-    tabs.set(m[1], m[2]);
-  return items.slice(0, 15).map((it, i) => {
-    const o = it;
-    const title = typeof o.title === "string" ? o.title.trim() : "";
-    const url = typeof o.href === "string" && /^https?:/i.test(o.href) ? o.href : typeof o.mobileHref === "string" && /^https?:/i.test(o.mobileHref) ? o.mobileHref : "";
-    if (!title || !url)
+  const rows = data.result?.data;
+  if (!Array.isArray(rows) || rows.length === 0)
+    throw new Error("新浪财经返回的内容读不懂");
+  const out = rows.slice(0, 40).map((o) => {
+    if (typeof o.title !== "string" || typeof o.url !== "string" || !/^https?:/i.test(o.url))
       return null;
-    const tk = o.extraInfo?.tab_key;
-    const platform = typeof tk === "string" && tabs.get(tk) || cfg.name;
+    const ctime = Number(o.ctime);
+    const intro = typeof o.intro === "string" ? o.intro : typeof o.summary === "string" ? o.summary : "";
     return {
-      community,
-      id: typeof o.itemKey === "string" && o.itemKey ? o.itemKey : `${cfg.url}#${i}`,
-      title: title.slice(0, 200),
-      author: platform,
+      community: "fin",
+      id: hashId(o.url),
+      title: o.title.slice(0, 200),
+      author: typeof o.media_name === "string" && o.media_name ? o.media_name : "新浪财经",
       avatar: null,
-      channel: cfg.name,
+      channel: "财经",
+      replies: null,
+      time: Number.isFinite(ctime) && ctime > 0 ? ctime * 1000 : null,
+      url: o.url,
+      excerpt: intro ? stripTags(intro).slice(0, 300) : null
+    };
+  }).filter((t) => !!t);
+  if (out.length === 0)
+    throw new Error("新浪财经返回的内容读不懂");
+  return out;
+};
+var entList = async (proxy) => {
+  let data;
+  try {
+    const r = await timedFetch("https://movie.douban.com/j/search_subjects?type=movie&tag=" + encodeURIComponent("热门") + "&page_limit=20&page_start=0", proxy);
+    if (r.status !== 200)
+      throw new Error(`豆瓣电影返回了 ${r.status}`);
+    data = await r.json();
+  } catch (e) {
+    if (e instanceof Error && /豆瓣电影返回/.test(e.message))
+      throw e;
+    throw new Error("豆瓣电影暂时连不上，过一会儿点 ↻ 再试");
+  }
+  const items = data.subjects;
+  if (!Array.isArray(items) || items.length === 0)
+    throw new Error("豆瓣电影返回的内容读不懂");
+  return items.slice(0, 40).map((o) => {
+    if (typeof o.title !== "string" || typeof o.url !== "string")
+      return null;
+    const hasRate = typeof o.rate === "string" && !!o.rate;
+    return {
+      community: "ent",
+      id: o.id ? String(o.id) : hashId(o.url),
+      title: `${o.title}${hasRate ? `（豆瓣 ${o.rate} 分）` : ""}`.slice(0, 200),
+      author: "豆瓣电影",
+      avatar: null,
+      channel: "娱乐",
       replies: null,
       time: null,
-      url,
-      excerpt: typeof o.desc === "string" && o.desc.trim() ? o.desc.replace(/\s+/g, " ").trim().slice(0, 300) : null
+      url: o.url,
+      excerpt: hasRate ? `豆瓣评分 ${String(o.rate)}` : null
     };
-  }).filter((t) => !!t && !!t.title && !!t.url);
+  }).filter((t) => !!t);
 };
+var communityList = async (proxy) => {
+  let body;
+  try {
+    const r = await timedFetch("https://bbs.hupu.com/bxj", proxy);
+    if (r.status !== 200)
+      throw new Error(`虎扑返回了 ${r.status}`);
+    body = await r.text();
+  } catch (e) {
+    if (e instanceof Error && /虎扑返回/.test(e.message))
+      throw e;
+    throw new Error("虎扑暂时连不上，过一会儿点 ↻ 再试");
+  }
+  const re = /<a[^>]+href="(\/\d{6,}\.html)"[^>]*>([\s\S]*?)<\/a>/g;
+  const out = [];
+  const seen = new Set;
+  let m;
+  while (m = re.exec(body)) {
+    const href = m[1];
+    const title = stripTags(m[2] ?? "").slice(0, 200);
+    if (title.length < 5)
+      continue;
+    const id = /\d+/.exec(href)?.[0] ?? href;
+    if (seen.has(id))
+      continue;
+    seen.add(id);
+    out.push({ community: "community", id, title, author: "虎扑", avatar: null, channel: "社区", replies: null, time: null, url: `https://bbs.hupu.com${href}` });
+    if (out.length >= 40)
+      break;
+  }
+  if (out.length === 0)
+    throw new Error("虎扑返回的内容读不懂");
+  return out;
+};
+var devList = async (proxy) => {
+  let body;
+  try {
+    const r = await timedFetch("https://github.com/trending?since=daily", proxy);
+    if (r.status !== 200)
+      throw new Error(`GitHub 返回了 ${r.status}`);
+    body = await r.text();
+  } catch (e) {
+    if (e instanceof Error && /GitHub 返回/.test(e.message))
+      throw e;
+    throw new Error("GitHub 暂时连不上，过一会儿点 ↻ 再试");
+  }
+  const blocks = body.match(/<article class="Box-row">[\s\S]*?<\/article>/g) ?? [];
+  const out = [];
+  for (const b of blocks) {
+    const path2 = /<h2[^>]*>[\s\S]*?<a[^>]+href="([^"]+)"/.exec(b)?.[1];
+    if (!path2 || !/^\/[^/]+\/[^/]+$/.test(path2))
+      continue;
+    const desc = stripTags(/<p class="col-9[^"]*"[^>]*>([\s\S]*?)<\/p>/.exec(b)?.[1] ?? "").slice(0, 220);
+    out.push({ community: "dev", id: path2, title: path2.slice(1).slice(0, 200), author: "GitHub", avatar: null, channel: "开发", replies: null, time: null, url: `https://github.com${path2}`, excerpt: desc || null });
+    if (out.length >= 30)
+      break;
+  }
+  if (out.length === 0)
+    throw new Error("GitHub Trending 返回的内容读不懂");
+  return out;
+};
+var weiboList = async (proxy) => {
+  let data;
+  try {
+    data = JSON.parse(await fetchH1Text("https://top.baidu.com/api/board?platform=wise&tab=realtime", proxy));
+  } catch (e) {
+    if (e instanceof SyntaxError)
+      throw new Error("百度热搜返回的内容读不懂");
+    throw new Error("百度热搜暂时连不上，过一会儿点 ↻ 再试");
+  }
+  const words = [];
+  const walk = (x) => {
+    if (!x || typeof x !== "object")
+      return;
+    if (Array.isArray(x)) {
+      for (const it of x)
+        walk(it);
+      return;
+    }
+    const o = x;
+    if (typeof o.word === "string" && o.word.trim()) {
+      words.push({ word: o.word.trim(), url: typeof o.url === "string" ? o.url : undefined });
+    }
+    for (const k in o)
+      walk(o[k]);
+  };
+  walk(data);
+  if (words.length === 0)
+    throw new Error("百度热搜返回的内容读不懂");
+  const out = [];
+  const seen = new Set;
+  for (const w of words) {
+    if (seen.has(w.word))
+      continue;
+    seen.add(w.word);
+    out.push({
+      community: "weibo",
+      id: hashId(w.word),
+      title: w.word.slice(0, 200),
+      author: "百度热搜",
+      avatar: null,
+      channel: "热搜",
+      replies: null,
+      time: null,
+      url: w.url || `https://www.baidu.com/s?wd=${encodeURIComponent(w.word)}`
+    });
+    if (out.length >= 50)
+      break;
+  }
+  return out;
+};
+var douyinList = async (proxy) => {
+  let data;
+  try {
+    const r = await timedFetch("https://www.iesdouyin.com/web/api/v2/hotsearch/billboard/word/", proxy);
+    if (r.status !== 200)
+      throw new Error(`抖音返回了 ${r.status}`);
+    data = await r.json();
+  } catch (e) {
+    if (e instanceof Error && /抖音返回/.test(e.message))
+      throw e;
+    throw new Error("抖音热榜暂时连不上，过一会儿点 ↻ 再试");
+  }
+  const list = data.word_list;
+  if (!Array.isArray(list) || list.length === 0)
+    throw new Error("抖音热榜返回的内容读不懂");
+  return list.slice(0, 50).map((o) => {
+    if (typeof o.word !== "string" || !o.word.trim())
+      return null;
+    const word = o.word.trim();
+    return {
+      community: "douyin",
+      id: hashId(word),
+      title: word.slice(0, 200),
+      author: typeof o.hot_value === "number" ? `热度 ${formatHot(o.hot_value)}` : "",
+      avatar: null,
+      channel: "热点",
+      replies: null,
+      time: null,
+      url: `https://www.douyin.com/search/${encodeURIComponent(word)}`,
+      excerpt: typeof o.sentence === "string" && o.sentence.trim() ? o.sentence.trim().slice(0, 200) : null
+    };
+  }).filter((t) => !!t);
+};
+var FEED_COMMUNITIES = new Set(["news", "tech", "fin", "ent", "community", "dev", "shopping", "weibo", "douyin"]);
 var hotThread = async (community, id, proxy) => {
   if (!/^\d{1,12}$/.test(id))
     throw new Error("请求的参数不对（id）");
@@ -1411,7 +1595,7 @@ var oschinaThread = async (id, proxy) => {
   };
   return { topic: t, opening, posts: [], page: 1, more: false };
 };
-var rebangThread = async (community, id, proxy) => {
+var feedThread = async (community, id, proxy) => {
   const topics = (await cachedList(community, "hot", proxy)).topics;
   const t = topics.find((x) => x.id === id);
   if (!t)
@@ -1654,8 +1838,24 @@ var cachedThread = async (key, proxy, force, load) => {
 var fetchList = async (community, channel, proxy) => {
   if (community === "toutiao")
     return toutiaoList(proxy);
-  if (REBANG[community])
-    return rebangList(community, proxy);
+  if (community === "news")
+    return newsList(proxy);
+  if (community === "tech")
+    return techList(proxy);
+  if (community === "fin")
+    return finList(proxy);
+  if (community === "ent")
+    return entList(proxy);
+  if (community === "community")
+    return communityList(proxy);
+  if (community === "dev")
+    return devList(proxy);
+  if (community === "shopping")
+    return shoppingList(proxy);
+  if (community === "weibo")
+    return weiboList(proxy);
+  if (community === "douyin")
+    return douyinList(proxy);
   if (community === "juejin")
     return juejinList(proxy);
   if (community === "ithome")
@@ -1735,7 +1935,7 @@ var server = http.createServer((req, res) => {
       if (community === "chengdu")
         return chengduThread(id, px);
       if (community === "shuangliu")
-        return rebangThread(community, id, px);
+        return feedThread(community, id, px);
       if (community === "oschina")
         return oschinaThread(id, px);
       if (community === "solidot")
@@ -1746,8 +1946,8 @@ var server = http.createServer((req, res) => {
         return ithomeThread(id, px);
       if (community === "toutiao")
         return hotThread(community, id, px);
-      if (REBANG[community])
-        return rebangThread(community, id, px);
+      if (FEED_COMMUNITIES.has(community))
+        return feedThread(community, id, px);
       return community === "linuxdo" ? linuxdoThread(id, page, px) : v2exThread(id, page, px);
     }).then(({ thread }) => json(res, 200, { ok: true, thread }), (e) => json(res, 200, { ok: false, error: netError(e).message }));
     return;

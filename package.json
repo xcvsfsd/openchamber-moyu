@@ -1,10 +1,10 @@
 {
   "name": "openchamber-moyu",
-  "version": "0.17.0",
+  "version": "0.18.0",
   "private": true,
   "type": "module",
   "license": "Apache-2.0",
-  "description": "摸鱼阅读：V2EX / linux.do / 知乎 / 头条 / CSDN / 开源中国 / InfoQ / 本地新闻（tophub 聚合 + 官网直出）",
+  "description": "摸鱼阅读：V2EX / linux.do / 掘金 / IT之家 / 开源中国 / Solidot / InfoQ / 今日头条 + 国内新闻·科技·财经·娱乐·社区·开发·购物·百度热搜·抖音 + 成都/双流本地新闻（官方 RSS 与公开接口直连）",
   "openchamber": {
     "apiVersion": 1,
     "engines": {

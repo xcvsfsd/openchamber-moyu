@@ -8,8 +8,8 @@ import { statSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { COMMUNITIES, type CommunityId, type Post, type Thread, type Topic } from '../shared/types.js';
-import { parseRss } from '../shared/rss.js';
-import { parseCdsbHome, extractCdsbArticle, parseBingNewsRss, mergeBingLocal } from '../shared/local.js';
+import { parseRss, type RssItem } from '../shared/rss.js';
+import { parseCdsbHome, extractCdsbArticle, parseBingNewsRss, mergeBingLocal, hashId } from '../shared/local.js';
 
 const port = Number(process.env.OPENCHAMBER_SERVICE_PORT);
 const token = process.env.OPENCHAMBER_SERVICE_TOKEN ?? '';
@@ -530,87 +530,244 @@ const shuangliuList = async (proxy?: string | null): Promise<Topic[]> => {
   throw new Error('双流本地新闻暂时连不上，过一会儿点 ↻ 再试');
 };
 
-// ---- 热榜聚合站 rebang.today（Next.js RSC 直出，一块数据带多个平台） ----
-// 首页/分类页/`?tab=` 都能取到 items[]：标题、直链、摘要、热度、平台名。
-const REBANG: Record<string, { url: string; name: string }> = {
-  news: { url: 'https://rebang.today/news', name: '国内新闻' },
-  tech: { url: 'https://rebang.today/tech', name: '科技' },
-  fin: { url: 'https://rebang.today/fin', name: '财经' },
-  ent: { url: 'https://rebang.today/ent', name: '娱乐' },
-  community: { url: 'https://rebang.today/community', name: '社区' },
-  dev: { url: 'https://rebang.today/dev', name: '开发' },
-  shopping: { url: 'https://rebang.today/shopping', name: '购物' },
-  weibo: { url: 'https://rebang.today/?tab=weibo', name: '微博' },
-  douyin: { url: 'https://rebang.today/?tab=douyin', name: '抖音' },
+// ---- 资讯/热榜直连源（rebang.today 已对程序访问加「浏览器验证」并只开放收费 API，改用各站官方 RSS / 公开接口） ----
+// 统一把 RSS 条目转成 Topic：hashId(url) 作稳定 id，正文=摘要卡；多源合并轮询交错、按 id 去重。
+const fetchH1Text = async (url: string, proxy?: string | null, timeoutMs = FETCH_TIMEOUT_MS): Promise<string> => {
+  await pace(url);
+  const ctrl = new AbortController();
+  const h = await h1get(url, ctrl.signal, { timeoutMs, proxy });
+  if (h.status !== 200) throw new Error(`返回了 ${h.status}`);
+  return h.body.toString('utf8');
 };
-// Next.js Flight：数据在 self.__next_f.push([1,"..."]) 的 JSON 字符串里
-const decodeFlight = (body: string): string => {
-  const re = /self\.__next_f\.push\(\[1,"((?:[^"\\]|\\.)*)"\]\)/g;
-  let out = '';
-  let m: RegExpExecArray | null;
-  while ((m = re.exec(body))) {
-    try { out += JSON.parse(`"${m[1]}"`) as string; } catch { /* 跳过坏分片 */ }
+const rssTopics = (items: RssItem[], community: CommunityId, channel: string, sourceName: string): Topic[] => {
+  const out: Topic[] = [];
+  for (const item of items) {
+    const link = (item.link ?? '').replace(/<!\[CDATA\[|\]\]>/g, '').trim();
+    const title = stripTags(item.title ?? '').slice(0, 200);
+    if (!title || !/^https?:\/\//i.test(link)) continue;
+    out.push({
+      community, id: hashId(link), title, author: sourceName, avatar: null, channel,
+      replies: null, time: millis(typeof item.pubDate === 'string' ? item.pubDate : null),
+      url: link,
+      excerpt: item.description ? stripTags(item.description).slice(0, 300) : null,
+    });
+    if (out.length >= 40) break;
   }
   return out;
 };
-// 从 needle 后第一个 [ 起做括号匹配，取出完整 JSON 数组（避开字符串里的括号）
-const grabArray = (s: string, needle: string): string | null => {
-  const at = s.indexOf(needle);
-  if (at < 0) return null;
-  const start = s.indexOf('[', at);
-  if (start < 0) return null;
-  let depth = 0, inStr = false, esc = false;
-  for (let k = start; k < s.length; k++) {
-    const c = s[k]!;
-    if (inStr) {
-      if (esc) esc = false;
-      else if (c === '\\') esc = true;
-      else if (c === '"') inStr = false;
-      continue;
+const mergeTopics = (batches: Topic[][], limit = 40): Topic[] => {
+  const seen = new Set<string>(); const out: Topic[] = [];
+  const maxLen = Math.max(0, ...batches.map((b) => b.length));
+  for (let i = 0; i < maxLen && out.length < limit; i++) {
+    for (const b of batches) {
+      const t = b[i];
+      if (!t || seen.has(t.id)) continue;
+      seen.add(t.id); out.push(t);
+      if (out.length >= limit) break;
     }
-    if (c === '"') inStr = true;
-    else if (c === '[') depth++;
-    else if (c === ']') { depth--; if (depth === 0) return s.slice(start, k + 1); }
   }
-  return null;
+  return out;
 };
-const rebangList = async (community: CommunityId, proxy?: string | null): Promise<Topic[]> => {
-  const cfg = REBANG[community];
-  if (!cfg) throw new Error('没有这个信息源');
-  let r;
+const combineFeeds = async (
+  feeds: Array<{ url: string; name: string }>, community: CommunityId, channel: string, proxy?: string | null,
+): Promise<Topic[]> => {
+  const batches: Topic[][] = [];
+  for (const f of feeds) {
+    try { batches.push(rssTopics(parseRss(await fetchH1Text(f.url, proxy)), community, channel, f.name)); }
+    catch { /* 单个源失败不断档 */ }
+  }
+  const merged = mergeTopics(batches, 40);
+  if (merged.length === 0) throw new Error('暂时连不上，过一会儿点 ↻ 再试');
+  return merged;
+};
+
+// 国内新闻：澎湃 + 联合早报（RSS 聚合，纯 HTTP/1.1）
+const newsList = (proxy?: string | null): Promise<Topic[]> => combineFeeds([
+  { url: 'https://plink.anyfeeder.com/thepaper', name: '澎湃新闻' },
+  { url: 'https://plink.anyfeeder.com/zaobao/realtime/china', name: '联合早报' },
+], 'news', '要闻', proxy);
+
+// 科技：爱范儿 + 少数派（官方 RSS）
+const techList = (proxy?: string | null): Promise<Topic[]> => combineFeeds([
+  { url: 'https://www.ifanr.com/feed', name: '爱范儿' },
+  { url: 'https://sspai.com/feed', name: '少数派' },
+], 'tech', '科技', proxy);
+
+// 购物：什么值得买（官方 RSS）
+const shoppingList = (proxy?: string | null): Promise<Topic[]> => combineFeeds([
+  { url: 'https://post.smzdm.com/feed/', name: '什么值得买' },
+], 'shopping', '购物', proxy);
+
+// 财经：新浪财经滚动新闻（公开 JSON 接口）
+const finList = async (proxy?: string | null): Promise<Topic[]> => {
+  let data: unknown;
   try {
-    r = await timedFetch(cfg.url, proxy);
-  } catch {
-    throw new Error('热榜聚合站暂时连不上，过一会儿点 ↻ 再试');
+    const r = await timedFetch('https://feed.mix.sina.com.cn/api/roll/get?pageid=153&lid=2516&num=20&page=1', proxy);
+    if (r.status !== 200) throw new Error(`新浪财经返回了 ${r.status}`);
+    data = await r.json();
+  } catch (e) {
+    if (e instanceof Error && /新浪财经返回/.test(e.message)) throw e;
+    throw new Error('新浪财经暂时连不上，过一会儿点 ↻ 再试');
   }
-  if (r.status !== 200) throw new Error(`热榜聚合站返回了 ${r.status}`);
-  const raw = decodeFlight(await r.text());
-  const seg = grabArray(raw, '"items"');
-  if (!seg) throw new Error('热榜聚合站返回的内容读不懂');
-  let items: unknown;
-  try { items = JSON.parse(seg); } catch { throw new Error('热榜聚合站返回的内容读不懂'); }
-  if (!Array.isArray(items) || items.length === 0) throw new Error('热榜聚合站返回的内容读不懂');
-  const tabs = new Map<string, string>();
-  for (const m of raw.matchAll(/"tabKey":"([^"]+)","name":"([^"]+)"/g)) tabs.set(m[1]!, m[2]!);
-  return items.slice(0, 15).map((it, i): Topic | null => {
-    const o = it as {
-      itemKey?: unknown; title?: unknown; href?: unknown; mobileHref?: unknown; desc?: unknown;
-      extraInfo?: { tab_key?: unknown; display_text_items?: Array<{ text?: unknown }> };
-    };
-    const title = typeof o.title === 'string' ? o.title.trim() : '';
-    const url = typeof o.href === 'string' && /^https?:/i.test(o.href) ? o.href
-      : typeof o.mobileHref === 'string' && /^https?:/i.test(o.mobileHref) ? o.mobileHref : '';
-    if (!title || !url) return null;
-    const tk = o.extraInfo?.tab_key;
-    const platform = (typeof tk === 'string' && tabs.get(tk)) || cfg.name;
-    return {
-      community, id: typeof o.itemKey === 'string' && o.itemKey ? o.itemKey : `${cfg.url}#${i}`,
-      title: title.slice(0, 200), author: platform, avatar: null, channel: cfg.name,
-      replies: null, time: null, url,
-      excerpt: typeof o.desc === 'string' && o.desc.trim() ? o.desc.replace(/\s+/g, ' ').trim().slice(0, 300) : null,
-    };
-  }).filter((t): t is Topic => !!t && !!t.title && !!t.url);
+  const rows = (data as { result?: { data?: unknown } }).result?.data;
+  if (!Array.isArray(rows) || rows.length === 0) throw new Error('新浪财经返回的内容读不懂');
+  const out = (rows as Array<{ title?: unknown; url?: unknown; intro?: unknown; summary?: unknown; ctime?: unknown; media_name?: unknown }>)
+    .slice(0, 40).map((o): Topic | null => {
+      if (typeof o.title !== 'string' || typeof o.url !== 'string' || !/^https?:/i.test(o.url)) return null;
+      const ctime = Number(o.ctime);
+      const intro = typeof o.intro === 'string' ? o.intro : typeof o.summary === 'string' ? o.summary : '';
+      return {
+        community: 'fin', id: hashId(o.url), title: o.title.slice(0, 200),
+        author: typeof o.media_name === 'string' && o.media_name ? o.media_name : '新浪财经',
+        avatar: null, channel: '财经', replies: null,
+        time: Number.isFinite(ctime) && ctime > 0 ? ctime * 1000 : null,
+        url: o.url,
+        excerpt: intro ? stripTags(intro).slice(0, 300) : null,
+      };
+    }).filter((t): t is Topic => !!t);
+  if (out.length === 0) throw new Error('新浪财经返回的内容读不懂');
+  return out;
 };
+
+// 娱乐：豆瓣电影热门（公开 JSON 接口）
+const entList = async (proxy?: string | null): Promise<Topic[]> => {
+  let data: unknown;
+  try {
+    const r = await timedFetch('https://movie.douban.com/j/search_subjects?type=movie&tag=' + encodeURIComponent('热门') + '&page_limit=20&page_start=0', proxy);
+    if (r.status !== 200) throw new Error(`豆瓣电影返回了 ${r.status}`);
+    data = await r.json();
+  } catch (e) {
+    if (e instanceof Error && /豆瓣电影返回/.test(e.message)) throw e;
+    throw new Error('豆瓣电影暂时连不上，过一会儿点 ↻ 再试');
+  }
+  const items = (data as { subjects?: unknown }).subjects;
+  if (!Array.isArray(items) || items.length === 0) throw new Error('豆瓣电影返回的内容读不懂');
+  return (items as Array<{ id?: unknown; title?: unknown; rate?: unknown; url?: unknown }>)
+    .slice(0, 40).map((o): Topic | null => {
+      if (typeof o.title !== 'string' || typeof o.url !== 'string') return null;
+      const hasRate = typeof o.rate === 'string' && !!o.rate;
+      return {
+        community: 'ent', id: o.id ? String(o.id) : hashId(o.url),
+        title: `${o.title}${hasRate ? `（豆瓣 ${o.rate} 分）` : ''}`.slice(0, 200),
+        author: '豆瓣电影', avatar: null, channel: '娱乐', replies: null, time: null, url: o.url,
+        excerpt: hasRate ? `豆瓣评分 ${String(o.rate)}` : null,
+      };
+    }).filter((t): t is Topic => !!t);
+};
+
+// 社区：虎扑步行街（服务端直出 HTML，抽帖子链接）
+const communityList = async (proxy?: string | null): Promise<Topic[]> => {
+  let body: string;
+  try {
+    const r = await timedFetch('https://bbs.hupu.com/bxj', proxy);
+    if (r.status !== 200) throw new Error(`虎扑返回了 ${r.status}`);
+    body = await r.text();
+  } catch (e) {
+    if (e instanceof Error && /虎扑返回/.test(e.message)) throw e;
+    throw new Error('虎扑暂时连不上，过一会儿点 ↻ 再试');
+  }
+  const re = /<a[^>]+href="(\/\d{6,}\.html)"[^>]*>([\s\S]*?)<\/a>/g;
+  const out: Topic[] = []; const seen = new Set<string>();
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(body))) {
+    const href = m[1]!; const title = stripTags(m[2] ?? '').slice(0, 200);
+    if (title.length < 5) continue;
+    const id = /\d+/.exec(href)?.[0] ?? href;
+    if (seen.has(id)) continue;
+    seen.add(id);
+    out.push({ community: 'community', id, title, author: '虎扑', avatar: null, channel: '社区', replies: null, time: null, url: `https://bbs.hupu.com${href}` });
+    if (out.length >= 40) break;
+  }
+  if (out.length === 0) throw new Error('虎扑返回的内容读不懂');
+  return out;
+};
+
+// 开发：GitHub Trending（日榜，服务端直出 HTML）
+const devList = async (proxy?: string | null): Promise<Topic[]> => {
+  let body: string;
+  try {
+    const r = await timedFetch('https://github.com/trending?since=daily', proxy);
+    if (r.status !== 200) throw new Error(`GitHub 返回了 ${r.status}`);
+    body = await r.text();
+  } catch (e) {
+    if (e instanceof Error && /GitHub 返回/.test(e.message)) throw e;
+    throw new Error('GitHub 暂时连不上，过一会儿点 ↻ 再试');
+  }
+  const blocks = body.match(/<article class="Box-row">[\s\S]*?<\/article>/g) ?? [];
+  const out: Topic[] = [];
+  for (const b of blocks) {
+    const path = /<h2[^>]*>[\s\S]*?<a[^>]+href="([^"]+)"/.exec(b)?.[1];
+    if (!path || !/^\/[^/]+\/[^/]+$/.test(path)) continue;
+    const desc = stripTags(/<p class="col-9[^"]*"[^>]*>([\s\S]*?)<\/p>/.exec(b)?.[1] ?? '').slice(0, 220);
+    out.push({ community: 'dev', id: path, title: path.slice(1).slice(0, 200), author: 'GitHub', avatar: null, channel: '开发', replies: null, time: null, url: `https://github.com${path}`, excerpt: desc || null });
+    if (out.length >= 30) break;
+  }
+  if (out.length === 0) throw new Error('GitHub Trending 返回的内容读不懂');
+  return out;
+};
+
+// 微博：微博站接口需登录/被 403，改用百度热搜（公开 JSON）；community id 保留 weibo 以兼容缓存与 UI。
+const weiboList = async (proxy?: string | null): Promise<Topic[]> => {
+  let data: unknown;
+  try {
+    data = JSON.parse(await fetchH1Text('https://top.baidu.com/api/board?platform=wise&tab=realtime', proxy));
+  } catch (e) {
+    if (e instanceof SyntaxError) throw new Error('百度热搜返回的内容读不懂');
+    throw new Error('百度热搜暂时连不上，过一会儿点 ↻ 再试');
+  }
+  const words: Array<{ word: string; url?: string }> = [];
+  const walk = (x: unknown): void => {
+    if (!x || typeof x !== 'object') return;
+    if (Array.isArray(x)) { for (const it of x) walk(it); return; }
+    const o = x as Record<string, unknown>;
+    if (typeof o.word === 'string' && o.word.trim()) {
+      words.push({ word: o.word.trim(), url: typeof o.url === 'string' ? o.url : undefined });
+    }
+    for (const k in o) walk(o[k]);
+  };
+  walk(data);
+  if (words.length === 0) throw new Error('百度热搜返回的内容读不懂');
+  const out: Topic[] = []; const seen = new Set<string>();
+  for (const w of words) {
+    if (seen.has(w.word)) continue;
+    seen.add(w.word);
+    out.push({
+      community: 'weibo', id: hashId(w.word), title: w.word.slice(0, 200), author: '百度热搜',
+      avatar: null, channel: '热搜', replies: null, time: null,
+      url: w.url || `https://www.baidu.com/s?wd=${encodeURIComponent(w.word)}`,
+    });
+    if (out.length >= 50) break;
+  }
+  return out;
+};
+
+// 抖音：热榜直连接口（公开 JSON，word_list）
+const douyinList = async (proxy?: string | null): Promise<Topic[]> => {
+  let data: unknown;
+  try {
+    const r = await timedFetch('https://www.iesdouyin.com/web/api/v2/hotsearch/billboard/word/', proxy);
+    if (r.status !== 200) throw new Error(`抖音返回了 ${r.status}`);
+    data = await r.json();
+  } catch (e) {
+    if (e instanceof Error && /抖音返回/.test(e.message)) throw e;
+    throw new Error('抖音热榜暂时连不上，过一会儿点 ↻ 再试');
+  }
+  const list = (data as { word_list?: unknown }).word_list;
+  if (!Array.isArray(list) || list.length === 0) throw new Error('抖音热榜返回的内容读不懂');
+  return (list as Array<{ word?: unknown; hot_value?: unknown; sentence?: unknown }>).slice(0, 50).map((o): Topic | null => {
+    if (typeof o.word !== 'string' || !o.word.trim()) return null;
+    const word = o.word.trim();
+    return {
+      community: 'douyin', id: hashId(word), title: word.slice(0, 200),
+      author: typeof o.hot_value === 'number' ? `热度 ${formatHot(o.hot_value)}` : '',
+      avatar: null, channel: '热点', replies: null, time: null,
+      url: `https://www.douyin.com/search/${encodeURIComponent(word)}`,
+      excerpt: typeof o.sentence === 'string' && o.sentence.trim() ? o.sentence.trim().slice(0, 200) : null,
+    };
+  }).filter((t): t is Topic => !!t);
+};
+
+const FEED_COMMUNITIES = new Set<CommunityId>(['news', 'tech', 'fin', 'ent', 'community', 'dev', 'shopping', 'weibo', 'douyin']);
 
 // 热榜正文=原文链接卡（无评论）：从 3 分钟列表缓存里按序号取，缓存未命中就现拉
 // 头条原文页是纯 JS 壳，只给转跳卡。
@@ -712,8 +869,8 @@ const oschinaThread = async (id: string, proxy?: string | null): Promise<Thread>
   return { topic: t, opening, posts: [], page: 1, more: false };
 };
 
-// rebang 源：只有摘要 + 原文链接（原文多为各站详情页，反爬不一，不抓正文）
-const rebangThread = async (community: CommunityId, id: string, proxy?: string | null): Promise<Thread> => {
+// 资讯/热榜源：只有摘要 + 原文链接（原文多为各站详情页，反爬不一，不抓正文）
+const feedThread = async (community: CommunityId, id: string, proxy?: string | null): Promise<Thread> => {
   const topics = (await cachedList(community, 'hot', proxy)).topics;
   const t = topics.find((x) => x.id === id);
   if (!t) throw new Error('帖子不存在');
@@ -910,7 +1067,15 @@ const cachedThread = async (
 
 const fetchList = async (community: CommunityId, channel: string, proxy?: string | null): Promise<Topic[]> => {
   if (community === 'toutiao') return toutiaoList(proxy);
-  if (REBANG[community]) return rebangList(community, proxy);
+  if (community === 'news') return newsList(proxy);
+  if (community === 'tech') return techList(proxy);
+  if (community === 'fin') return finList(proxy);
+  if (community === 'ent') return entList(proxy);
+  if (community === 'community') return communityList(proxy);
+  if (community === 'dev') return devList(proxy);
+  if (community === 'shopping') return shoppingList(proxy);
+  if (community === 'weibo') return weiboList(proxy);
+  if (community === 'douyin') return douyinList(proxy);
   if (community === 'juejin') return juejinList(proxy);
   if (community === 'ithome') return ithomeList(proxy);
   if (community === 'oschina') return oschinaList(proxy);
@@ -974,13 +1139,13 @@ const server = http.createServer((req, res) => {
       if (community === 'infoq') return infoqThread(id, px);
       if (community === 'chengdu') return chengduThread(id, px);
       // 双流西航港只有摘要 + 原文链接（各 outlets 反爬不一，不抓正文），复用摘要卡逻辑
-      if (community === 'shuangliu') return rebangThread(community, id, px);
+      if (community === 'shuangliu') return feedThread(community, id, px);
       if (community === 'oschina') return oschinaThread(id, px);
       if (community === 'solidot') return solidotThread(id, px);
       if (community === 'juejin') return juejinThread(id, px);
       if (community === 'ithome') return ithomeThread(id, px);
       if (community === 'toutiao') return hotThread(community, id, px);
-      if (REBANG[community]) return rebangThread(community, id, px);
+      if (FEED_COMMUNITIES.has(community)) return feedThread(community, id, px);
       return community === 'linuxdo' ? linuxdoThread(id, page, px) : v2exThread(id, page, px);
     }).then(
       ({ thread }) => json(res, 200, { ok: true, thread }),
